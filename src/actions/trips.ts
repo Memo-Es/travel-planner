@@ -171,16 +171,16 @@ export async function addExpense(
   itemId: string | null,
   input: ExpenseInput,
 ) {
-  await requireTripAccess(tripId);
+  const trip = await requireTripAccess(tripId);
   if (itemId) await requireItemAccess(itemId);
-  const id = await addExpenseRecord(tripId, itemId, input);
+  const id = await addExpenseRecord(trip.teamId, tripId, itemId, input);
   revalidatePath("/");
   return id;
 }
 
 export async function updateExpense(expenseId: string, input: ExpenseInput) {
-  await requireExpenseAccess(expenseId);
-  await updateExpenseRecord(expenseId, input);
+  const expense = await requireExpenseAccess(expenseId);
+  await updateExpenseRecord(expense.trip.teamId, expenseId, input);
   revalidatePath("/");
 }
 
