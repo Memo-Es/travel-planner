@@ -1,7 +1,7 @@
-// One-off cleanup: before the Paid by field existed, or when an AI assistant
-// was told who covered a cost and had nowhere structured to put it (the MCP
-// server never sets paidById, see src/app/mcp/route.ts), the answer ended up
-// as prose instead: a plan titled "Dinner - EUR 71 (paid by Max)", an expense
+// One-off cleanup: before the Paid by field existed, or before the MCP server
+// could set it (see src/app/mcp/route.ts), an AI assistant that was told who
+// covered a cost had nowhere structured to put it, and the answer ended up as
+// prose instead: a plan titled "Dinner - EUR 71 (paid by Max)", an expense
 // called "Desayuno, pagado por Max", or a note saying "Paid by Memo. Split 3
 // ways". Those read fine but feed nothing, because the balances Finances
 // computes only ever read the structured paidById field.

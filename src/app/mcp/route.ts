@@ -14,11 +14,15 @@ import {
 import { checkPlace, resolvePlacesKey } from "@/lib/places";
 import { recordCheckPlace } from "@/lib/places-usage";
 import {
+  addExpenseRecord,
   addItemToStop,
   colorSchema,
   dateStringSchema,
+  deleteExpenseRecord,
+  expenseAccess,
   itemAccess,
   moveItemToDay,
+  resolvePayer,
   setAttendance,
   setPlanCost,
   stopAccess,
@@ -26,6 +30,7 @@ import {
   teamAccess,
   timeStringSchema,
   toItemData,
+  updateExpenseRecord,
 } from "@/lib/planner";
 
 // The MCP server: what Claude, ChatGPT and any other MCP client talk to once
@@ -39,7 +44,7 @@ const INSTRUCTIONS = `Travel Planner holds trips that people plan together.
 
 A trip (for example "Europe 2026") has stops: a place with a first and last day, like "Barcelona, 10 to 13 Nov". Each stop has plans in three sections: stay (where they sleep), transport (flights, trains, transfers) and activities. A plan has a title and can have a day within its stop, a local start time and - alongside it - a finish time, a real place (check_place first, then pass what it returned as location and location_url), a cost in the trip's currency, a link and a short note. People on the trip sign up for the plans they're going to, so a group can split up; set_going signs up the person you're helping, never anyone else.
 
-Who paid for a cost is a person's own bookkeeping, set from Finances in the app, not through this server - there's no field for it here on purpose. If you're told who covered something, don't write it into the note (e.g. "paid by Memo"): tell the person to set it themselves in Finances instead. A note is for what the cost or plan actually is - a confirmation, a reminder, what it needs - never who's paying.
+A plan's cost is one or more expenses, each with an amount and who paid it, which is what Finances splits and settles up from. Give who paid as paid_by on add_plan, update_plan, add_expense or update_expense, using a name from the trip's people, or "me" for the person you're helping. Only set it when you were told who paid, and leave it out rather than guess. Never write who paid into a plan's title or note (e.g. "paid by Memo"): Finances ignores text, so it would not count. A note is for what the cost or plan actually is - a confirmation, a reminder, what it needs. A plan's cost on add_plan and update_plan is its first expense; use add_expense for a second one on the same plan (the taxi to a museum), or for a cost that belongs to the stop and no plan (a tip, a shared snack). get_trips lists each plan's expenses and each stop's loose ones with their ids. Change one with update_expense, and only delete one with delete_expense when the person asks.
 
 Start with get_trips to see what exists and get ids. When asked to plan something, add stops and plans rather than replacing what is there, keep a plan's day inside its stop's dates (change the stop's dates first if needed), and only delete a plan when the person asks for it. Dates are YYYY-MM-DD and times are 24 hour HH:mm, local to the place.
 
@@ -57,6 +62,21 @@ const SECTION_NAMES = {
 } as const;
 
 const day = (d: Date) => d.toISOString().slice(0, 10);
+
+const expenseOut = (e: {
+  id: string;
+  title: string;
+  amount: number;
+  paidBy: { name: string } | null;
+}) => ({
+  expense_id: e.id,
+  title: e.title,
+  amount: e.amount,
+  paid_by: e.paidBy?.name ?? null,
+});
+
+const PAID_BY_HELP =
+  'Who paid, as named in the trip\'s people, or "me" for the person you\'re helping. Only when you were told; leave it out rather than guess';
 
 function result(message: string, data?: unknown) {
   return {
@@ -114,7 +134,7 @@ function buildServer(userId: string) {
     {
       title: "Get trips",
       description:
-        "Lists the trips this person is part of, each with its currency, its people and its stops in order, and each stop's plans by section with their ids, days, start and end times, locations, costs, links and who's going. Pass trip_id to get one trip.",
+        "Lists the trips this person is part of, each with its currency, its people and its stops in order, and each stop's plans by section with their ids, days, start and end times, locations, costs, links and who's going. Each plan lists its expenses (amount and who paid) and each stop lists its loose expenses. Pass trip_id to get one trip.",
       inputSchema: {
         trip_id: z.string().optional().describe("Only this trip"),
       },
@@ -142,7 +162,25 @@ function buildServer(userId: string) {
                         orderBy: { createdAt: "asc" },
                         select: { user: { select: { name: true } } },
                       },
-                      expenses: { select: { amount: true } },
+                      expenses: {
+                        orderBy: [{ order: "asc" }, { createdAt: "asc" }],
+                        select: {
+                          id: true,
+                          title: true,
+                          amount: true,
+                          paidBy: { select: { name: true } },
+                        },
+                      },
+                    },
+                  },
+                  expenses: {
+                    where: { itemId: null },
+                    orderBy: [{ order: "asc" }, { createdAt: "asc" }],
+                    select: {
+                      id: true,
+                      title: true,
+                      amount: true,
+                      paidBy: { select: { name: true } },
                     },
                   },
                 },
@@ -169,6 +207,7 @@ function buildServer(userId: string) {
           start: day(stop.start),
           end: day(stop.end),
           color: stop.color,
+          loose_expenses: stop.expenses.map(expenseOut),
           plans: stop.items.map((item) => ({
             plan_id: item.id,
             section: SECTION_NAMES[item.section],
@@ -178,12 +217,12 @@ function buildServer(userId: string) {
             end_time: item.endTime,
             location: item.location,
             location_url: item.locationUrl,
-            // A single number for a tool that only ever meant "this plan
-            // cost X" - a person may since have logged several expenses on
-            // it by hand, which this totals rather than lists.
+            // The plan's total, for the common "this plan cost X"; the
+            // expenses behind it are listed below.
             cost: item.expenses.length
               ? item.expenses.reduce((sum, e) => sum + e.amount, 0)
               : null,
+            expenses: item.expenses.map(expenseOut),
             link: item.url || null,
             notes: item.notes,
             attachments: item._count.attachments,
@@ -326,12 +365,13 @@ function buildServer(userId: string) {
           .optional()
           .describe("Its maps_link from check_place, needs a location"),
         cost: z.number().optional().describe("In the trip's currency"),
+        paid_by: z.string().optional().describe(`${PAID_BY_HELP}. Needs a cost`),
         link: z.string().optional().describe("Booking or info page, http(s)"),
         notes: z
           .string()
           .optional()
           .describe(
-            "A short note, e.g. booking details or a reminder - never who paid, which a person sets in Finances",
+            "A short note, e.g. booking details or a reminder - never who paid, which goes in paid_by",
           ),
       },
     },
@@ -346,11 +386,19 @@ function buildServer(userId: string) {
         location?: string;
         location_url?: string;
         cost?: number;
+        paid_by?: string;
         link?: string;
         notes?: string;
       }) => {
         const stop = await stopAccess(userId, args.stop_id);
         inStop(args.date ?? null, stop);
+        if (args.paid_by && args.cost === undefined)
+          throw new Error("Who paid needs a cost");
+        // Resolved before anything is written, so a name that isn't on the
+        // trip leaves no half-added plan behind.
+        const paidById = args.paid_by
+          ? await resolvePayer(stop.teamId, userId, args.paid_by)
+          : undefined;
         if (args.time && !args.date) throw new Error("A time needs a date");
         if (args.end_time && !args.time)
           throw new Error("An end time needs a start time");
@@ -367,7 +415,7 @@ function buildServer(userId: string) {
           notes: args.notes ?? null,
         });
         if (args.cost !== undefined) {
-          await setPlanCost(stop.id, id, args.title, args.cost ?? null);
+          await setPlanCost(stop.id, id, args.title, args.cost ?? null, paidById);
         }
         revalidatePath("/");
         return result(`Added ${args.title.trim()} to ${stop.label}`, {
@@ -382,7 +430,7 @@ function buildServer(userId: string) {
     {
       title: "Change a plan",
       description:
-        "Changes a plan's title, day, time, end time, location, cost or link. Leave out what stays the same, and pass null to clear a day, time, end time, location, cost or link.",
+        "Changes a plan's title, day, time, end time, location, cost, who paid it or link. The cost and who paid are its first expense; use update_expense for another one. Leave out what stays the same, and pass null to clear a day, time, end time, location, cost, who paid or link.",
       inputSchema: {
         plan_id: z.string(),
         title: z.string().optional(),
@@ -402,12 +450,17 @@ function buildServer(userId: string) {
           .optional()
           .describe("Its maps_link from check_place, needs a location"),
         cost: z.number().nullable().optional(),
+        paid_by: z
+          .string()
+          .nullable()
+          .optional()
+          .describe(`${PAID_BY_HELP}. Null clears it`),
         link: z.string().nullable().optional(),
         notes: z
           .string()
           .nullable()
           .optional()
-          .describe("Pass null to clear it - never who paid, which a person sets in Finances"),
+          .describe("Pass null to clear it - never who paid, which goes in paid_by"),
       },
       annotations: { idempotentHint: true },
     },
@@ -421,10 +474,30 @@ function buildServer(userId: string) {
         location?: string | null;
         location_url?: string | null;
         cost?: number | null;
+        paid_by?: string | null;
         link?: string | null;
         notes?: string | null;
       }) => {
         const item = await itemAccess(userId, args.plan_id);
+        // Checked up front so a bad name or a plan with no cost writes nothing.
+        const paidById =
+          args.paid_by === undefined
+            ? undefined
+            : args.paid_by === null
+              ? null
+              : await resolvePayer(item.trip.teamId, userId, args.paid_by);
+        const firstExpense =
+          paidById !== undefined && args.cost === undefined
+            ? await prisma.expense.findFirst({
+                where: { itemId: item.id },
+                orderBy: [{ order: "asc" }, { createdAt: "asc" }],
+                select: { id: true },
+              })
+            : null;
+        if (paidById !== undefined && args.cost === undefined && !firstExpense)
+          throw new Error(
+            "This plan has no cost yet. Give a cost along with who paid.",
+          );
         const date =
           args.date === undefined
             ? item.date
@@ -458,7 +531,12 @@ function buildServer(userId: string) {
         });
         await prisma.tripItem.update({ where: { id: item.id }, data });
         if (args.cost !== undefined) {
-          await setPlanCost(item.tripId, item.id, title, args.cost);
+          await setPlanCost(item.tripId, item.id, title, args.cost, paidById);
+        } else if (firstExpense) {
+          await prisma.expense.update({
+            where: { id: firstExpense.id },
+            data: { paidById },
+          });
         }
         revalidatePath("/");
         return result(`Updated ${data.title}`);
@@ -543,6 +621,133 @@ function buildServer(userId: string) {
       }
       const { message, data } = await recordCheckPlace(team.id, query, places);
       return result(message, data);
+    }),
+  );
+
+  server.registerTool(
+    "add_expense",
+    {
+      title: "Add an expense",
+      description:
+        "Adds a cost to a stop: on a plan when plan_id is given (a taxi to a museum is a second expense on the museum's plan), or on the stop itself with no plan (a tip, a shared snack). The amount is in the trip's currency. Say who paid with paid_by when you were told.",
+      inputSchema: {
+        stop_id: z.string(),
+        title: z.string().describe('What it was for, e.g. "Taxi to the museum"'),
+        amount: z.number().describe("In the trip's currency, more than 0"),
+        plan_id: z
+          .string()
+          .optional()
+          .describe("The plan it was for, on this stop. Leave out for a cost on the stop itself"),
+        paid_by: z.string().optional().describe(PAID_BY_HELP),
+      },
+    },
+    tool(
+      async (args: {
+        stop_id: string;
+        title: string;
+        amount: number;
+        plan_id?: string;
+        paid_by?: string;
+      }) => {
+        const stop = await stopAccess(userId, args.stop_id);
+        if (args.plan_id) {
+          const plan = await itemAccess(userId, args.plan_id);
+          if (plan.tripId !== stop.id)
+            throw new Error(`That plan isn't on ${stop.label}.`);
+        }
+        const paidById = args.paid_by
+          ? await resolvePayer(stop.teamId, userId, args.paid_by)
+          : undefined;
+        const id = await addExpenseRecord(
+          stop.teamId,
+          stop.id,
+          args.plan_id ?? null,
+          { title: args.title, amount: args.amount, paidById },
+        );
+        revalidatePath("/");
+        return result(`Added ${args.title.trim()} to ${stop.label}`, {
+          expense_id: id,
+        });
+      },
+    ),
+  );
+
+  server.registerTool(
+    "update_expense",
+    {
+      title: "Change an expense",
+      description:
+        "Changes an expense's name, amount, who paid it, or which plan it is on. Leave out what stays the same. Pass paid_by null to clear who paid, and plan_id null to make it a cost on the stop itself. Get expense ids from get_trips.",
+      inputSchema: {
+        expense_id: z.string(),
+        title: z.string().optional(),
+        amount: z.number().optional().describe("In the trip's currency, more than 0"),
+        paid_by: z
+          .string()
+          .nullable()
+          .optional()
+          .describe(`${PAID_BY_HELP}. Null clears it`),
+        plan_id: z
+          .string()
+          .nullable()
+          .optional()
+          .describe(
+            "Move it onto another plan of the same stop, or null for a cost on the stop itself",
+          ),
+      },
+      annotations: { idempotentHint: true },
+    },
+    tool(
+      async (args: {
+        expense_id: string;
+        title?: string;
+        amount?: number;
+        paid_by?: string | null;
+        plan_id?: string | null;
+      }) => {
+        const expense = await expenseAccess(userId, args.expense_id);
+        const teamId = expense.trip.teamId;
+        if (args.plan_id) {
+          const plan = await itemAccess(userId, args.plan_id);
+          if (plan.tripId !== expense.tripId)
+            throw new Error(`That plan isn't on ${expense.trip.label}.`);
+        }
+        const paidById =
+          args.paid_by === undefined
+            ? undefined
+            : args.paid_by === null
+              ? null
+              : await resolvePayer(teamId, userId, args.paid_by);
+        await updateExpenseRecord(
+          teamId,
+          expense.id,
+          {
+            title: args.title ?? expense.title,
+            amount: args.amount ?? expense.amount,
+            paidById,
+          },
+          args.plan_id,
+        );
+        revalidatePath("/");
+        return result(`Updated ${args.title?.trim() ?? expense.title}`);
+      },
+    ),
+  );
+
+  server.registerTool(
+    "delete_expense",
+    {
+      title: "Delete an expense",
+      description:
+        "Deletes one expense, for everyone on the trip. The plan it was on stays. Only use it when the person asks.",
+      inputSchema: { expense_id: z.string() },
+      annotations: { destructiveHint: true },
+    },
+    tool(async ({ expense_id }: { expense_id: string }) => {
+      const expense = await expenseAccess(userId, expense_id);
+      await deleteExpenseRecord(expense.id);
+      revalidatePath("/");
+      return result(`Deleted ${expense.title}`);
     }),
   );
 

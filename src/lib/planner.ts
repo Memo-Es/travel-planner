@@ -81,9 +81,8 @@ export const expenseSchema = z.object({
     .positive("Amount must be more than 0")
     .finite()
     .max(10_000_000),
-  /** Who fronted the money, for splitting costs. Optional and left out
-   * entirely by the MCP tools, which never set or change it - this is a
-   * human-bookkeeping field, not something an agent decides. */
+  /** Who fronted the money, for splitting costs. Left out, it stays as it
+   * was; null clears it. */
   paidById: z.string().nullable().optional(),
 });
 
@@ -179,31 +178,68 @@ export async function addExpenseRecord(
   return expense.id;
 }
 
+/** `itemId`, when given, also moves the cost onto that plan (null makes it a
+ * cost on the stop itself); the caller checks the plan is on the same stop. */
 export async function updateExpenseRecord(
   teamId: string,
   expenseId: string,
   input: ExpenseInput,
+  itemId?: string | null,
 ) {
   const parsed = expenseSchema.parse(input);
   await assertValidPayer(teamId, parsed.paidById);
-  await prisma.expense.update({ where: { id: expenseId }, data: parsed });
+  await prisma.expense.update({
+    where: { id: expenseId },
+    data: itemId === undefined ? parsed : { ...parsed, itemId },
+  });
+}
+
+/** Turns what someone calls a person into a member of the team: "me" is the
+ * person asking, otherwise a full name, or a first name no one else on the
+ * team shares, ignoring case. Says who the people are when it can't tell, so
+ * a caller can correct itself rather than guess. */
+export async function resolvePayer(
+  teamId: string,
+  userId: string,
+  who: string,
+): Promise<string> {
+  const needle = who.trim().toLowerCase();
+  if (needle === "me") return userId;
+  const members = await prisma.membership.findMany({
+    where: { teamId },
+    orderBy: { createdAt: "asc" },
+    select: { user: { select: { id: true, name: true } } },
+  });
+  const people = members.map((m) => m.user);
+  const lower = (name: string) => name.trim().toLowerCase();
+  const full = people.filter((p) => lower(p.name) === needle);
+  const first = people.filter((p) => lower(p.name).split(/\s+/)[0] === needle);
+  const hits = full.length > 0 ? full : first;
+  if (hits.length === 1) return hits[0].id;
+  const list = people.map((p) => p.name).join(", ");
+  throw new Error(
+    hits.length > 1
+      ? `More than one person on this trip is called "${who}". Use their full name: ${list}.`
+      : `No one on this trip is called "${who}". The people are ${list}. Use "me" for the person you're helping.`,
+  );
 }
 
 export async function deleteExpenseRecord(expenseId: string) {
   await prisma.expense.delete({ where: { id: expenseId } });
 }
 
-/** The MCP `cost` field is a single number per plan, kept for AI tools that
- * only ever meant "this plan cost X" and never multiple expenses or who
- * paid - a human adds those from the app. A cost of null clears it; a
- * number upserts into the FIRST expense already on the plan (if a person has
- * since added several by hand, only that one moves), or creates one titled
- * after the plan. */
+/** The MCP `cost` field is a single number per plan, for the common "this
+ * plan cost X". A cost of null clears it; a number upserts into the FIRST
+ * expense already on the plan (if there are several, only that one moves), or
+ * creates one titled after the plan. `paidById` goes with it: left out it
+ * stays as it was, null clears it. A second cost on the same plan is its own
+ * expense, see addExpenseRecord. */
 export async function setPlanCost(
   tripId: string,
   itemId: string,
   title: string,
   amount: number | null,
+  paidById?: string | null,
 ) {
   const [first] = await prisma.expense.findMany({
     where: { itemId },
@@ -215,9 +251,14 @@ export async function setPlanCost(
     return;
   }
   if (first) {
-    await prisma.expense.update({ where: { id: first.id }, data: { amount } });
+    await prisma.expense.update({
+      where: { id: first.id },
+      data: paidById === undefined ? { amount } : { amount, paidById },
+    });
   } else {
-    await prisma.expense.create({ data: { tripId, itemId, title, amount } });
+    await prisma.expense.create({
+      data: { tripId, itemId, title, amount, paidById: paidById ?? null },
+    });
   }
 }
 

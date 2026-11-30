@@ -53,8 +53,9 @@ it asks. The assistant then reaches every trip you're part of, and you can
 disconnect it from the same place.
 
 It can list trips, add and change stops, and add, change, move and delete
-plans, through the same checks the app uses. It can't delete stops or touch
-attachments, invites or settings.
+plans, through the same checks the app uses. It can also add, change and delete
+a plan's expenses and say who paid each one, which Finances splits from. It
+can't delete stops or touch attachments, invites or settings.
 
 It can also look up a real place with `check_place` (hours, whether it's open
 right now, phone number, rating, and a hint on how to book it), so it's
