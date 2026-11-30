@@ -39,6 +39,8 @@ const INSTRUCTIONS = `Travel Planner holds trips that people plan together.
 
 A trip (for example "Europe 2026") has stops: a place with a first and last day, like "Barcelona, 10 to 13 Nov". Each stop has plans in three sections: stay (where they sleep), transport (flights, trains, transfers) and activities. A plan has a title and can have a day within its stop, a local start time and - alongside it - a finish time, a real place (check_place first, then pass what it returned as location and location_url), a cost in the trip's currency, a link and a short note. People on the trip sign up for the plans they're going to, so a group can split up; set_going signs up the person you're helping, never anyone else.
 
+Who paid for a cost is a person's own bookkeeping, set from Finances in the app, not through this server - there's no field for it here on purpose. If you're told who covered something, don't write it into the note (e.g. "paid by Memo"): tell the person to set it themselves in Finances instead. A note is for what the cost or plan actually is - a confirmation, a reminder, what it needs - never who's paying.
+
 Start with get_trips to see what exists and get ids. When asked to plan something, add stops and plans rather than replacing what is there, keep a plan's day inside its stop's dates (change the stop's dates first if needed), and only delete a plan when the person asks for it. Dates are YYYY-MM-DD and times are 24 hour HH:mm, local to the place.
 
 check_place looks up a real place by name (include the city, e.g. "Disfrutar, Barcelona") and returns whether it's actually open, its phone number, rating and a booking hint - real facts, not a guess, so use it before holding or recommending somewhere rather than trusting what you already think you know about it. This server still can't check a specific table or time slot, or book anything itself. If you have your own way to do that (browsing, a connector), use it, and the usual rule changes by whether it costs money. For something free to hold - a restaurant table, a museum slot, anything with no deposit or card required - go ahead and secure it once you've confirmed it's actually available, then record it here with add_plan or update_plan (title, the real time, its link, and a note with the confirmation or what it needs); a popular table can be gone by the time you'd ask, so confirming and holding it is the useful thing to do, not a question to raise first. The moment payment is involved - a deposit, a card on file, a non-refundable fare - stop and tell the person what you found instead of completing it, and recording an option you haven't booked as a note on the plan is often the more honest result than marking it Scheduled.`;
@@ -328,7 +330,9 @@ function buildServer(userId: string) {
         notes: z
           .string()
           .optional()
-          .describe("A short note, e.g. booking details or a reminder"),
+          .describe(
+            "A short note, e.g. booking details or a reminder - never who paid, which a person sets in Finances",
+          ),
       },
     },
     tool(
@@ -403,7 +407,7 @@ function buildServer(userId: string) {
           .string()
           .nullable()
           .optional()
-          .describe("Pass null to clear it"),
+          .describe("Pass null to clear it - never who paid, which a person sets in Finances"),
       },
       annotations: { idempotentHint: true },
     },
