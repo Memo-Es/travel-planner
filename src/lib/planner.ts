@@ -144,14 +144,33 @@ export async function expenseAccess(userId: string, expenseId: string) {
   return expense;
 }
 
+/** `paidById`, when set, has to be someone actually on this trip's team.
+ * The field itself is just a string - Prisma's FK only guarantees the id
+ * is SOME user in the whole database, not one who was ever part of this
+ * trip - so without this, Finances could end up crediting a cost to a
+ * person who isn't even a teammate, the moment a request didn't come from
+ * the form's own dropdown (which only ever offers real teammates). */
+async function assertValidPayer(
+  teamId: string,
+  paidById: string | null | undefined,
+) {
+  if (!paidById) return;
+  const membership = await prisma.membership.findUnique({
+    where: { userId_teamId: { userId: paidById, teamId } },
+  });
+  if (!membership) throw new Error("That person isn't on this team.");
+}
+
 /** Adds a cost to a stop - on a plan when `itemId` is given, loose on the
  * stop otherwise. */
 export async function addExpenseRecord(
+  teamId: string,
   tripId: string,
   itemId: string | null,
   input: ExpenseInput,
 ) {
   const parsed = expenseSchema.parse(input);
+  await assertValidPayer(teamId, parsed.paidById);
   const count = await prisma.expense.count({ where: { tripId, itemId } });
   const expense = await prisma.expense.create({
     data: { tripId, itemId, order: count, ...parsed },
@@ -161,10 +180,12 @@ export async function addExpenseRecord(
 }
 
 export async function updateExpenseRecord(
+  teamId: string,
   expenseId: string,
   input: ExpenseInput,
 ) {
   const parsed = expenseSchema.parse(input);
+  await assertValidPayer(teamId, parsed.paidById);
   await prisma.expense.update({ where: { id: expenseId }, data: parsed });
 }
 
